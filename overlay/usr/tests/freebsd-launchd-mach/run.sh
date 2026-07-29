@@ -14,6 +14,14 @@
 
 set -u
 
+# Primary NIC for the network-facing gates below. The CI NIC differs per
+# arch — e1000/em0 on the amd64 lane, virtio/vtnet0 on arm64 — so detect
+# the first non-loopback interface instead of hardcoding em0 (a hardcoded
+# em0 made IPCFG-RPC/-IPCONFIG fail on arm64 with ipconfigd fully healthy).
+# Fallback em0 keeps old behavior if detection comes up empty.
+IFNAME=$(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep -v '^lo' | head -1)
+[ -n "$IFNAME" ] || IFNAME=em0
+
 # 1. kernel-side: mach module registered. mach is compiled INTO the kernel
 # (#181), so it's a kernel module rather than a separate .ko. The kld* CLIs
 # were retired (#193); kextstat -m queries the module by name via modfind(2)
@@ -1253,10 +1261,10 @@ if [ -f /var/log/ipconfigd.stderr ]; then
     echo "--- /var/log/ipconfigd.stderr ---"
     cat /var/log/ipconfigd.stderr
     echo "--- end ipconfigd.stderr ---"
-    # Also dump the bound state for visibility — ifconfig em0 + the
-    # default route + resolv.conf. Best-effort.
-    echo "--- ifconfig em0 ---"
-    ifconfig em0 2>&1 || true
+    # Also dump the bound state for visibility — ifconfig on the primary
+    # NIC + the default route + resolv.conf. Best-effort.
+    echo "--- ifconfig $IFNAME ---"
+    ifconfig "$IFNAME" 2>&1 || true
     echo "--- netstat -rn (default route) ---"
     netstat -rn -f inet 2>&1 | head -20 || true
     echo "--- netstat -rn -f inet6 (iter 7a SLAAC default) ---"
@@ -1266,17 +1274,17 @@ if [ -f /var/log/ipconfigd.stderr ]; then
     echo "--- end bound-state dump ---"
 fi
 
-# IPCFG-RPC — iter-5a Mach-RPC round-trip: ipconfigrpctest does
+# IPCFG-RPC — iter-5a Mach-RPC round-trip: ipconfigrpctest does the
 # bootstrap_look_up for com.apple.IPConfiguration, calls
 # ipconfig_if_count (expects >= 1 after BOUND) + ipconfig_if_addr
-# ("em0") (expects 10.0.2.15 from SLIRP), prints IPCFG-RPC-OK on
-# success. Runs AFTER the BOUND/STORE markers so the worker has
-# already populated bound_state.
+# ($IFNAME — the detected primary NIC) (expects 10.0.2.15 from SLIRP),
+# prints IPCFG-RPC-OK on success. Runs AFTER the BOUND/STORE markers so
+# the worker has already populated bound_state.
 ipconfigrpctest=/usr/tests/freebsd-launchd-mach/ipconfigrpctest
 if [ ! -x "$ipconfigrpctest" ]; then
     echo "IPCFG-RPC-FAIL: $ipconfigrpctest missing"
 else
-    "$ipconfigrpctest" || true	# marker gates in boot-test.sh
+    "$ipconfigrpctest" "$IFNAME" || true	# marker gates in boot-test.sh
 fi
 
 # IPCFG-IPCONFIG — iter 8 Apple-shape CLI smoke. The same
@@ -1286,7 +1294,7 @@ fi
 # calls the MIG stub, and prints the result.
 #
 # Marker: IPCFG-IPCONFIG-OK on both subcommands returning the expected
-# values (em0=10.0.2.15 from SLIRP; ifcount>=1). -FAIL on any mismatch.
+# values ($IFNAME=10.0.2.15 from SLIRP; ifcount>=1). -FAIL on any mismatch.
 # MDNS-BOOT + MDNS-ENGINE — iter 2 mDNSResponder. bootstrap_look_up
 # for com.apple.mDNSResponder via mdnstest gates MDNS-BOOT-OK. The
 # daemon itself logs MDNS-ENGINE-OK to /var/log/mDNSResponder.stderr
@@ -1437,9 +1445,9 @@ if [ ! -x "$ipconfig_cli" ]; then
     echo "IPCFG-IPCONFIG-FAIL: $ipconfig_cli missing"
 else
     cli_count=$("$ipconfig_cli" ifcount 2>&1 || true)
-    cli_addr=$("$ipconfig_cli" getifaddr em0 2>&1 || true)
+    cli_addr=$("$ipconfig_cli" getifaddr "$IFNAME" 2>&1 || true)
     echo "  ipconfig ifcount -> $cli_count"
-    echo "  ipconfig getifaddr em0 -> $cli_addr"
+    echo "  ipconfig getifaddr $IFNAME -> $cli_addr"
     case "$cli_count" in
         ''|*[!0-9]*)
             echo "IPCFG-IPCONFIG-FAIL: ifcount non-numeric '$cli_count'"
@@ -1448,9 +1456,9 @@ else
             if [ "$cli_count" -lt 1 ]; then
                 echo "IPCFG-IPCONFIG-FAIL: ifcount=$cli_count < 1"
             elif [ "$cli_addr" != "10.0.2.15" ]; then
-                echo "IPCFG-IPCONFIG-FAIL: em0 addr '$cli_addr' != 10.0.2.15"
+                echo "IPCFG-IPCONFIG-FAIL: $IFNAME addr '$cli_addr' != 10.0.2.15"
             else
-                echo "IPCFG-IPCONFIG-OK: ipconfig ifcount=$cli_count em0=$cli_addr"
+                echo "IPCFG-IPCONFIG-OK: ipconfig ifcount=$cli_count $IFNAME=$cli_addr"
             fi
             ;;
     esac
