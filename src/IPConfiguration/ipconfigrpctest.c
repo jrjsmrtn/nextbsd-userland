@@ -2,9 +2,16 @@
  * ipconfigrpctest — iter 5a RPC liveness probe for ipconfigd.
  *
  * bootstrap_look_up the service, call ipconfig_if_count (expects
- * 1 after BOUND), call ipconfig_if_addr("em0") (expects the
+ * 1 after BOUND), call ipconfig_if_addr(argv[1]) (expects the
  * SLIRP-assigned address, typically 10.0.2.15). Prints
  * IPCFG-RPC-OK on success; the marker gates in tests/boot-test.sh.
+ *
+ * The interface comes from argv[1] (default "em0" for compatibility):
+ * the CI NIC differs per arch — e1000/em0 on the amd64 lane,
+ * virtio/vtnet0 on arm64 — and a hardcoded em0 made this probe fail
+ * on arm64 even with ipconfigd fully healthy (its IPCFG-RPC-FAIL was
+ * mis-read as an arm64 MIG bug; see userland PR #50's first arm64
+ * full-suite run). run.sh passes the detected first non-lo interface.
  *
  * Build (build.sh): cc + the MIG-generated ipconfigUser.c.
  */
@@ -21,7 +28,7 @@
 #include <string.h>
 
 int
-main(void)
+main(int argc, char *argv[])
 {
 	mach_port_t svc = MACH_PORT_NULL;
 	kern_return_t kr;
@@ -31,6 +38,7 @@ main(void)
 	ipconfig_status_t status = ipconfig_status_internal_error_e;
 	char abuf[INET_ADDRSTRLEN];
 	struct in_addr in_a;
+	const char *ifname = (argc > 1) ? argv[1] : "em0";
 
 	kr = bootstrap_look_up(bootstrap_port,
 	    "com.apple.IPConfiguration", &svc);
@@ -54,23 +62,24 @@ main(void)
 	}
 
 	(void)memset(name, 0, sizeof(name));
-	(void)strlcpy(name, "em0", sizeof(name));
+	(void)strlcpy(name, ifname, sizeof(name));
 	kr = ipconfig_if_addr(svc, name, &addr, &status);
 	if (kr != KERN_SUCCESS) {
-		printf("IPCFG-RPC-FAIL: ipconfig_if_addr returned 0x%x\n",
-		    (unsigned)kr);
+		printf("IPCFG-RPC-FAIL: ipconfig_if_addr(%s) returned 0x%x\n",
+		    ifname, (unsigned)kr);
 		return (1);
 	}
 	if (status != ipconfig_status_success_e) {
-		printf("IPCFG-RPC-FAIL: ipconfig_if_addr status=%d\n",
-		    (int)status);
+		printf("IPCFG-RPC-FAIL: ipconfig_if_addr(%s) status=%d\n",
+		    ifname, (int)status);
 		return (1);
 	}
 	in_a.s_addr = addr;
 	if (inet_ntop(AF_INET, &in_a, abuf, sizeof(abuf)) == NULL)
 		(void)strlcpy(abuf, "?", sizeof(abuf));
-	printf("  ipconfig_if_addr(em0) -> %s\n", abuf);
+	printf("  ipconfig_if_addr(%s) -> %s\n", ifname, abuf);
 
-	printf("IPCFG-RPC-OK: ipconfig_if_count=%d em0=%s\n", count, abuf);
+	printf("IPCFG-RPC-OK: ipconfig_if_count=%d %s=%s\n", count, ifname,
+	    abuf);
 	return (0);
 }
